@@ -138,6 +138,12 @@ const char *tinyasr_file_next(tinyasr_file *f);
 float tinyasr_file_progress(const tinyasr_file *f); /* 0..1; -1 for NULL */
 void tinyasr_file_free(tinyasr_file *f);
 
+/* Full-context pass without VAD segmentation (appends tail_samples zeros; e.g. 12800 = 0.8s).
+ * Returns a heap-allocated JSON array of {"text","start","end"} (free with tinyasr_str_free), or NULL. */
+char *tinyasr_full_novad(const tinyasr_models *m, const float *pcm, size_t n, const char *langs, uint32_t beam,
+                         size_t tail_samples);
+void tinyasr_str_free(char *s);
+
 #ifdef __cplusplus
 }
 #endif

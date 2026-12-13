@@ -236,3 +236,82 @@ impl Default for Options {
         Options { start_lang: String::new(), clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM, low_cpu: false }
     }
 }
+
+/// Direct ASR runner without Silero VAD (for pre-segmented benchmark clips and parity checks).
+pub struct DirectAsr {
+    asr: model::Model,
+    #[cfg(feature = "std")]
+    exec: Option<alloc::sync::Arc<par::Exec>>,
+}
+
+impl DirectAsr {
+    pub fn load(asr: &[u8]) -> Result<DirectAsr, &'static str> {
+        Ok(DirectAsr {
+            asr: crate::model::Model::from_bytes(asr)?,
+            #[cfg(feature = "std")]
+            exec: None,
+        })
+    }
+
+    #[cfg(feature = "std")]
+    pub fn set_threads(&mut self, threads: usize) {
+        self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Pool(par::Pool::new(threads))));
+    }
+
+    pub fn langs(&self) -> Vec<&str> {
+        self.asr.langs.iter().map(|l| l.code.as_str()).collect()
+    }
+
+    fn with_threads<R>(&self, body: impl FnOnce() -> R) -> R {
+        #[cfg(feature = "std")]
+        let r = par::enter(self.exec.as_ref(), body);
+        #[cfg(not(feature = "std"))]
+        let r = body();
+        pool::clear();
+        r
+    }
+
+    fn format_tokens(&self, toks: &[crate::model::Token], lang_idx: usize) -> (Vec<u32>, String) {
+        let ids: Vec<u32> = toks.iter().map(|t| t.id).collect();
+        let ws = crate::text::words(&self.asr.pieces, toks, 0.0);
+        let mut out = String::new();
+        for (i, w) in ws.into_iter().enumerate() {
+            if i > 0 && !w.join {
+                out.push(' ');
+            }
+            out.push_str(&crate::text::show_quotes(w.w, &self.asr.langs[lang_idx]));
+        }
+        (ids, out)
+    }
+
+    pub fn full_novad(&self, audio: &[f32], lang: &str, beam: usize, tail_samples: usize) -> Result<(Vec<u32>, String), &'static str> {
+        let lang_idx = self.asr.lang_index(lang).ok_or("unknown language code")?;
+        let mut buf = audio.to_vec();
+        if tail_samples > 0 {
+            buf.resize(buf.len() + tail_samples, 0.0);
+        }
+        let toks = self.with_threads(|| self.asr.full(&buf, lang_idx, beam.max(1), false));
+        Ok(self.format_tokens(&toks, lang_idx))
+    }
+
+    pub fn stream_novad(&self, audio: &[f32], lang: &str, tail_samples: usize) -> Result<(Vec<u32>, String), &'static str> {
+        let lang_idx = self.asr.lang_index(lang).ok_or("unknown language code")?;
+        let mut buf = audio.to_vec();
+        if tail_samples > 0 {
+            buf.resize(buf.len() + tail_samples, 0.0);
+        }
+        let toks = self.with_threads(|| {
+            let mut st = self.asr.stream(lang_idx);
+            let mut t = st.accept(&buf);
+            t.extend(st.finish());
+            t
+        });
+        Ok(self.format_tokens(&toks, lang_idx))
+    }
+
+    pub fn fbank(audio: &[f32]) -> (usize, Vec<f32>) {
+        let t = crate::fbank::Fbank::num_frames(audio.len());
+        let feats = crate::fbank::Fbank::new().frames(audio, 0, t);
+        (t, feats)
+    }
+}

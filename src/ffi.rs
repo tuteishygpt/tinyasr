@@ -415,3 +415,62 @@ pub unsafe extern "C" fn tinyasr_file_free(f: *mut CFile) {
         drop(unsafe { Box::from_raw(f) });
     }
 }
+
+/// Full-context pass without VAD (appends `tail_samples` of silence); returns a heap-allocated JSON array
+/// of {"text","start","end"} (free with `tinyasr_str_free`), or NULL if `m` is NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_full_novad(
+    m: *const Models,
+    pcm: *const f32,
+    n: usize,
+    lang_list: *const c_char,
+    beam: u32,
+    tail_samples: usize,
+) -> *mut c_char {
+    let Some(m) = (unsafe { m.as_ref() }) else {
+        return core::ptr::null_mut();
+    };
+    let x = unsafe { samples(pcm, n) };
+    let mut buf = x.to_vec();
+    if tail_samples > 0 {
+        buf.resize(buf.len() + tail_samples, 0.0);
+    }
+    let allowed_langs = crate::allowed(m, &unsafe { langs(lang_list) });
+    let lang = allowed_langs[0];
+    let beam = if beam > 0 { beam as usize } else { crate::DEFAULT_BEAM };
+    let toks = m.with_threads(|| m.asr.full(&buf, lang, beam, false));
+    let ws = crate::text::words(&m.asr.pieces, &toks, 0.0);
+    let ws = crate::text::balance_quotes(ws);
+    let ws = crate::text::units(ws, m.asr.langs[lang].units);
+    let mut out_words = Vec::with_capacity(ws.len());
+    for w in ws {
+        out_words.push(Word {
+            text: crate::text::show_quotes(w.w, &m.asr.langs[lang]),
+            start: w.t as f32,
+            end: w.te as f32,
+            join: w.join,
+        });
+    }
+    let mut json = String::new();
+    words(&out_words, &mut json);
+    let len = json.len();
+    // SAFETY: NUL-terminated UTF-8 buffer allocated via Vec<u8> and freed via tinyasr_str_free.
+    let mut raw = json.into_bytes();
+    raw.push(0);
+    let mut boxed = raw.into_boxed_slice();
+    let ptr = boxed.as_mut_ptr() as *mut c_char;
+    // Encode capacity/len in a tiny header? No: store Box::into_raw of CString-like Vec via alloc::ffi::CString.
+    core::mem::forget(boxed);
+    let _ = len;
+    ptr
+}
+
+/// Free a string returned by `tinyasr_full_novad`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_str_free(s: *mut c_char) {
+    if !s.is_null() {
+        // SAFETY: `s` came from `tinyasr_full_novad` as a NUL-terminated boxed slice of bytes.
+        let len = unsafe { CStr::from_ptr(s) }.to_bytes_with_nul().len();
+        drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(s as *mut u8, len)) });
+    }
+}
